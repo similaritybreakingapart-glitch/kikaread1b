@@ -1123,10 +1123,13 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
   trPlSynonyms.textContent = '';
   trPlCategories.innerHTML = '';
 
+  const wordPromise = translateWord(word);
   openDrawer();
 
   try {
-    const wordRes = await translateWord(word);
+    const wordRes = await wordPromise;
+    // Wait for slide-up transition to finish so the drawer never reflows mid-animation
+    await waitForDrawerSlide();
     if (wordRes && activeWord === word) {
       // 1. English Results (First)
       trEnPrimary.textContent = wordRes.en.primary || '[No translation]';
@@ -1148,6 +1151,7 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
       }
     }
   } catch (err) {
+    await waitForDrawerSlide();
     trEnPrimary.textContent = '[Connection error]';
     trPlPrimary.textContent = '[Błąd połączenia]';
   }
@@ -1175,28 +1179,68 @@ async function openSentenceMode(sentenceText, sentBlock = null, label = 'Sentenc
   sentEnText.innerHTML = '<span class="spinner"></span>';
   sentPlText.innerHTML = '<span class="spinner"></span>';
 
+  const sentPromise = translateSentence(sentenceText);
   openDrawer();
 
   try {
-    const sentRes = await translateSentence(sentenceText);
+    const sentRes = await sentPromise;
+    await waitForDrawerSlide();
     if (sentRes && activeSentence === sentenceText) {
       sentEnText.textContent = sentRes.en;
       sentPlText.textContent = sentRes.pl;
     }
   } catch (err) {
+    await waitForDrawerSlide();
     sentEnText.textContent = '[Sentence error]';
     sentPlText.textContent = '[Błąd zdania]';
   }
 }
 
+function renderCategories(categories, containerEl) {
+  if (!containerEl) return;
+  containerEl.innerHTML = '';
+  if (!categories || !categories.length) return;
+
+  categories.forEach(cat => {
+    const row = document.createElement('div');
+    row.className = 'pos-group';
+    row.innerHTML = `
+      <span class="pos-tag">${escapeHtml(cat.pos)}</span>
+      <span class="pos-synonyms-list">${escapeHtml(cat.synonyms.join(', '))}</span>
+    `;
+    containerEl.appendChild(row);
+  });
+}
+
 let drawerDismissTimer = null;
+let drawerAnimEndTime = 0;
+
+function waitForDrawerSlide() {
+  const remaining = drawerAnimEndTime - performance.now();
+  if (remaining <= 0) return Promise.resolve();
+  return new Promise(resolve => setTimeout(resolve, remaining));
+}
 
 function openDrawer() {
   clearTimeout(drawerDismissTimer);
+  const wasOpen = drawer.classList.contains('open') &&
+    !drawer.classList.contains('wave-out-left') &&
+    !drawer.classList.contains('wave-out-right');
+
   drawer.classList.remove('wave-out-left', 'wave-out-right', 'dragging');
   drawer.style.transform = '';
   drawer.style.opacity = '';
-  drawer.classList.add('open');
+
+  if (wasOpen) {
+    drawerAnimEndTime = 0;
+    return;
+  }
+
+  drawerAnimEndTime = performance.now() + 205;
+  // Separate layout from transition start so frame 0 isn't dropped
+  requestAnimationFrame(() => {
+    drawer.classList.add('open');
+  });
 }
 
 function clearReaderSelections() {

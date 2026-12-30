@@ -27,9 +27,39 @@ let quizEnabled = localStorage.getItem('kika_quiz_enabled') !== 'false';
 let quizFrequency = localStorage.getItem('kika_quiz_freq') || 'page'; // 'page' or 'chapter'
 let wordTagsMap = {}; // word -> { word, status: 'learned' | 'learning', contextSentence }
 
-// Multi-tap detection
+// Multi-tap detection (words)
 let tapCount = 0;
 let tapTimer = null;
+
+// Temporary sentence bookmark (triple-tap on sentence space)
+const TEMP_BOOKMARK_KEY = 'kika_temp_bookmark';
+let tempBookmark = loadTempBookmark(); // { bookId, chapterIndex, pageIndex, sentIdx } | null
+let bookmarkArmedToClear = false;
+let bookmarkClearTimer = null;
+let lastReaderScrollTop = 0;
+let sentTapCount = 0;
+let sentTapTimer = null;
+let sentTapTargetIdx = -1;
+
+function loadTempBookmark() {
+  try {
+    const raw = localStorage.getItem(TEMP_BOOKMARK_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveTempBookmark(bm) {
+  tempBookmark = bm;
+  if (bm) {
+    localStorage.setItem(TEMP_BOOKMARK_KEY, JSON.stringify(bm));
+  } else {
+    localStorage.removeItem(TEMP_BOOKMARK_KEY);
+  }
+  clearTimeout(bookmarkClearTimer);
+  bookmarkClearTimer = null;
+}
 
 // --- DOM Elements ---
 const libraryView = document.getElementById('library-view');
@@ -55,7 +85,8 @@ const btnTopNext = document.getElementById('btn-top-next');
 
 // Translation Drawer Elements
 const drawer = document.getElementById('translation-drawer');
-const drawerDrag = document.getElementById('drawer-drag');
+const btnCloseDrawer = document.getElementById('btn-close-drawer');
+const btnCloseDrawerSent = document.getElementById('btn-close-drawer-sent');
 
 // Drawer Mode Containers
 const drawerWordMode = document.getElementById('drawer-word-mode');
@@ -64,6 +95,7 @@ const drawerSentenceMode = document.getElementById('drawer-sentence-mode');
 // Word UI Elements
 const trWord = document.getElementById('tr-word');
 const trPos = document.getElementById('tr-pos');
+const trContextSentence = document.getElementById('tr-context-sentence');
 const trEnPrimary = document.getElementById('tr-en-primary');
 const trEnSynonyms = document.getElementById('tr-en-synonyms');
 const trEnCategories = document.getElementById('tr-en-categories');
@@ -73,7 +105,8 @@ const trPlCategories = document.getElementById('tr-pl-categories');
 const btnTts = document.getElementById('btn-tts');
 const btnTriggerSentTr = document.getElementById('btn-trigger-sent-tr');
 
-// Sentence UI Elements
+// Sentence / Phrase UI Elements
+const sentModeLabel = document.getElementById('sent-mode-label');
 const sentOrigText = document.getElementById('sent-orig-text');
 const sentEnText = document.getElementById('sent-en-text');
 const sentPlText = document.getElementById('sent-pl-text');
@@ -123,13 +156,20 @@ async function init() {
   chkQuizEnabled.checked = quizEnabled;
   updateQuizFreqButtons();
   wordTagsMap = await getAllWordTags();
-  
-  if (btnTriggerSentTr) {
-    btnTriggerSentTr.innerHTML = `${TRANSLATE_ICON_SVG} Translate Full Sentence`;
-  }
 
   wireEvents();
-  loadLibrary();
+  await loadLibrary();
+
+  // Auto-open the last opened book on app startup
+  const lastBookId = localStorage.getItem('kika_last_book_id');
+  if (lastBookId) {
+    const exists = await getBookData(lastBookId).catch(() => null);
+    if (exists && exists.data) {
+      await openBook(lastBookId);
+    } else {
+      localStorage.removeItem('kika_last_book_id');
+    }
+  }
 }
 
 function updateQuizFreqButtons() {
@@ -232,8 +272,16 @@ function wireEvents() {
     }
   }, { passive: true });
 
-  // Close Drawer
-  drawerDrag.addEventListener('click', closeDrawer);
+  // Close Drawer buttons
+  if (btnCloseDrawer) btnCloseDrawer.addEventListener('click', closeDrawer);
+  if (btnCloseDrawerSent) btnCloseDrawerSent.addEventListener('click', closeDrawer);
+
+  // Diagonal wave flick-to-close gesture on translation drawer
+  setupDrawerSwipeDismiss();
+
+  // Hold-and-drag multi-word phrase selection
+  setupPhraseSelection();
+
   readerView.addEventListener('click', (e) => {
     if (!e.target.closest('.word-token') && !e.target.closest('.sentence-expand-btn') && !e.target.closest('.translation-drawer')) {
       closeDrawer();
@@ -274,12 +322,28 @@ function wireEvents() {
   btnQuizFreqPage.addEventListener('click', () => setQuizFrequency('page'));
   btnQuizFreqChapter.addEventListener('click', () => setQuizFrequency('chapter'));
 
-  // Reader Scroll Tracking (debounced)
+  // Reader Scroll Tracking (debounced) + immediate save when app backgrounds
   let scrollTimeout;
   readerView.addEventListener('scroll', () => {
+    const st = readerView.scrollTop;
+    if (bookmarkArmedToClear && tempBookmark && !bookmarkClearTimer && st > lastReaderScrollTop + 2) {
+      bookmarkClearTimer = setTimeout(() => {
+        if (bookmarkArmedToClear && tempBookmark) {
+          document.querySelectorAll('.sentence-block.temp-bookmark').forEach(el => el.classList.remove('temp-bookmark'));
+          saveTempBookmark(null);
+          bookmarkArmedToClear = false;
+        }
+        bookmarkClearTimer = null;
+      }, 3000);
+    }
+    lastReaderScrollTop = st;
     clearTimeout(scrollTimeout);
     scrollTimeout = setTimeout(handleScrollProgress, 120);
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') handleScrollProgress();
+  });
+  window.addEventListener('pagehide', handleScrollProgress);
 }
 
 // --- Library & Book Handling ---
@@ -318,6 +382,9 @@ async function loadLibrary() {
       if (e.target.closest('.delete-btn')) {
         e.stopPropagation();
         if (confirm(`Remove "${b.title}" from library?`)) {
+          if (localStorage.getItem('kika_last_book_id') === b.id) {
+            localStorage.removeItem('kika_last_book_id');
+          }
           deleteBook(b.id).then(loadLibrary);
         }
         return;
@@ -384,16 +451,51 @@ async function openBook(bookId) {
 
     const prog = await getProgress(bookId);
     currentChapterIndex = Math.min(prog.chapterIndex || 0, currentBook.chapters.length - 1);
-    currentPageIndex = prog.sentenceIndex ? Math.floor(prog.sentenceIndex / SENTENCES_PER_PAGE) : 0;
+    const chLen = currentBook.chapters[currentChapterIndex].sentences.length;
+    const savedSent = Math.min(prog.sentenceIndex || 0, Math.max(0, chLen - 1));
+    currentPageIndex = Math.floor(savedSent / SENTENCES_PER_PAGE);
+
+    localStorage.setItem('kika_last_book_id', bookId);
 
     libraryView.style.display = 'none';
     readerView.style.display = 'block';
 
+    // Arm temp bookmark auto-clear when reopening the book it belongs to
+    bookmarkArmedToClear = Boolean(tempBookmark && tempBookmark.bookId === bookId);
+    lastReaderScrollTop = 0;
+
     renderPage();
+
+    // Restore exact sentence/line scroll position once layout settles
+    restoreScrollPosition(savedSent, prog.scrollPct || 0);
   } catch (err) {
     alert('Error loading book: ' + err.message);
     console.error(err);
   }
+}
+
+function restoreScrollPosition(targetSentIdx, fallbackPct) {
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (!currentBook) return;
+      const targetEl = readerContent.querySelector(`.sentence-block[data-sent-idx="${targetSentIdx}"]`);
+      const pageStart = currentPageIndex * SENTENCES_PER_PAGE;
+      if (targetEl && targetSentIdx > pageStart) {
+        const headerOffset = 62;
+        const containerTop = readerView.getBoundingClientRect().top;
+        const elTop = targetEl.getBoundingClientRect().top;
+        const delta = elTop - containerTop - headerOffset;
+        readerView.scrollTop = Math.max(0, readerView.scrollTop + delta);
+      } else if (fallbackPct > 0) {
+        const maxScroll = Math.max(0, readerView.scrollHeight - readerView.clientHeight);
+        readerView.scrollTop = maxScroll * fallbackPct;
+      } else {
+        readerView.scrollTop = 0;
+      }
+      lastReaderScrollTop = readerView.scrollTop;
+      updateProgressBar();
+    });
+  });
 }
 
 function showLibrary() {
@@ -613,13 +715,45 @@ function renderPage() {
     sentBlock.className = 'sentence-block';
     sentBlock.dataset.sentIdx = globalSentIdx;
 
+    if (
+      tempBookmark &&
+      tempBookmark.bookId === currentBook.id &&
+      tempBookmark.chapterIndex === currentChapterIndex &&
+      tempBookmark.sentIdx === globalSentIdx
+    ) {
+      sentBlock.classList.add('temp-bookmark');
+    }
+
+    // Triple-tap on sentence background space (not words/buttons) toggles temporary red bookmark
+    sentBlock.addEventListener('click', (e) => {
+      if (e.target.closest('.word-token') || e.target.closest('.sentence-expand-btn')) return;
+      if (sentTapTargetIdx !== globalSentIdx) {
+        sentTapTargetIdx = globalSentIdx;
+        sentTapCount = 0;
+      }
+      sentTapCount++;
+      clearTimeout(sentTapTimer);
+      if (sentTapCount >= 3) {
+        sentTapCount = 0;
+        sentTapTargetIdx = -1;
+        toggleTempBookmark(globalSentIdx, sentBlock);
+        return;
+      }
+      sentTapTimer = setTimeout(() => {
+        sentTapCount = 0;
+        sentTapTargetIdx = -1;
+      }, 360);
+    });
+
     const tokens = tokenizeSentence(sent);
+    let wordCounter = 0;
     tokens.forEach(tok => {
       if (tok.type === 'word') {
         const span = document.createElement('span');
         span.className = 'word-token';
         const cleaned = cleanToken(tok.text).toLowerCase();
         span.dataset.word = cleaned;
+        span.dataset.wordIdx = wordCounter++;
         span.textContent = tok.text;
 
         // Apply saved tags if present
@@ -629,9 +763,13 @@ function renderPage() {
           else if (tag.status === 'learning') span.classList.add('tag-learning');
         }
         
-        // Multi-tap detection
+        // Multi-tap detection (skipped if a phrase-drag just finished)
         span.addEventListener('click', (e) => {
           e.stopPropagation();
+          if (suppressNextClick) {
+            suppressNextClick = false;
+            return;
+          }
           handleWordTap(tok.text, sent, span, sentBlock);
         });
 
@@ -676,6 +814,32 @@ function renderPage() {
   `;
 
   updateProgressBar();
+}
+
+function toggleTempBookmark(sentIdx, sentBlock) {
+  const isSame =
+    tempBookmark &&
+    tempBookmark.bookId === currentBook.id &&
+    tempBookmark.chapterIndex === currentChapterIndex &&
+    tempBookmark.sentIdx === sentIdx;
+
+  document.querySelectorAll('.sentence-block.temp-bookmark').forEach(el => el.classList.remove('temp-bookmark'));
+
+  if (isSame) {
+    saveTempBookmark(null);
+    bookmarkArmedToClear = false;
+  } else {
+    sentBlock.classList.add('temp-bookmark');
+    saveTempBookmark({
+      bookId: currentBook.id,
+      chapterIndex: currentChapterIndex,
+      pageIndex: currentPageIndex,
+      sentIdx,
+    });
+    // Don't auto-clear until the app is reopened next time
+    bookmarkArmedToClear = false;
+    if (navigator.vibrate) navigator.vibrate(15);
+  }
 }
 
 // --- Multi-Tap Word Handler (Single / Double / Triple) ---
@@ -756,12 +920,14 @@ function updateWordDomTags(word, status) {
 
 // --- Translation Drawer Modes ---
 
-// 1. Word Mode (Shows word, TTS, English 1st, Polish 2nd, categories - NO blank sentence)
+// 1. Word Mode (Shows word, TTS, translate-sentence icon, X, German sentence context, English 1st, Polish 2nd)
 async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
   const word = cleanToken(rawWord);
   if (!word) return;
 
-  document.querySelectorAll('.word-token.selected').forEach(el => el.classList.remove('selected'));
+  document.querySelectorAll('.word-token.selected, .word-token.phrase-selected').forEach(el => {
+    el.classList.remove('selected', 'phrase-selected');
+  });
   document.querySelectorAll('.sentence-block.active-sentence').forEach(el => el.classList.remove('active-sentence'));
 
   tokenEl.classList.add('selected');
@@ -776,6 +942,19 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
 
   trWord.textContent = word;
   trPos.style.display = 'none';
+
+  // Show full German sentence inside drawer with the tapped word highlighted (untranslated)
+  if (trContextSentence) {
+    if (sentenceText) {
+      const escapedSent = escapeHtml(sentenceText);
+      const escapedWord = escapeHtml(word).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?<![\\p{L}])(${escapedWord})(?![\\p{L}])`, 'giu');
+      trContextSentence.innerHTML = escapedSent.replace(regex, '<mark>$1</mark>');
+      trContextSentence.style.display = 'block';
+    } else {
+      trContextSentence.style.display = 'none';
+    }
+  }
   
   trEnPrimary.innerHTML = '<span class="spinner"></span>';
   trEnSynonyms.textContent = '';
@@ -785,7 +964,7 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
   trPlSynonyms.textContent = '';
   trPlCategories.innerHTML = '';
 
-  drawer.classList.add('open');
+  openDrawer();
 
   try {
     const wordRes = await translateWord(word);
@@ -815,23 +994,29 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
   }
 }
 
-// 2. Sentence Mode (ONLY displays the sentence translation - NO blank words, NO wasted space)
-async function openSentenceMode(sentenceText, sentBlock = null) {
+// 2. Sentence / Phrase Mode (ONLY displays the sentence or selected phrase translation)
+async function openSentenceMode(sentenceText, sentBlock = null, label = 'Sentence Context') {
+  if (label === 'Sentence Context') {
+    document.querySelectorAll('.word-token.selected, .word-token.phrase-selected').forEach(el => {
+      el.classList.remove('selected', 'phrase-selected');
+    });
+  }
   document.querySelectorAll('.sentence-block.active-sentence').forEach(el => el.classList.remove('active-sentence'));
   if (sentBlock) sentBlock.classList.add('active-sentence');
 
   activeWord = '';
   activeSentence = sentenceText;
 
-  // Switch Drawer to Sentence Mode
+  // Switch Drawer to Sentence/Phrase Mode
   drawerWordMode.style.display = 'none';
   drawerSentenceMode.style.display = 'block';
+  if (sentModeLabel) sentModeLabel.textContent = label;
 
   sentOrigText.textContent = `"${sentenceText}"`;
   sentEnText.innerHTML = '<span class="spinner"></span>';
   sentPlText.innerHTML = '<span class="spinner"></span>';
 
-  drawer.classList.add('open');
+  openDrawer();
 
   try {
     const sentRes = await translateSentence(sentenceText);
@@ -845,36 +1030,300 @@ async function openSentenceMode(sentenceText, sentBlock = null) {
   }
 }
 
-function renderCategories(categories, containerEl) {
-  if (!containerEl) return;
-  containerEl.innerHTML = '';
-  if (!categories || !categories.length) return;
+let drawerDismissTimer = null;
 
-  categories.forEach(cat => {
-    const row = document.createElement('div');
-    row.className = 'pos-group';
-    row.innerHTML = `
-      <span class="pos-tag">${escapeHtml(cat.pos)}</span>
-      <span class="pos-synonyms-list">${escapeHtml(cat.synonyms.join(', '))}</span>
-    `;
-    containerEl.appendChild(row);
+function openDrawer() {
+  clearTimeout(drawerDismissTimer);
+  drawer.classList.remove('wave-out-left', 'wave-out-right', 'dragging');
+  drawer.style.transform = '';
+  drawer.style.opacity = '';
+  drawer.classList.add('open');
+}
+
+function clearReaderSelections() {
+  document.querySelectorAll('.word-token.selected, .word-token.phrase-selected').forEach(el => {
+    el.classList.remove('selected', 'phrase-selected');
+  });
+  document.querySelectorAll('.sentence-block.active-sentence').forEach(el => {
+    el.classList.remove('active-sentence');
   });
 }
 
 function closeDrawer() {
-  drawer.classList.remove('open');
-  document.querySelectorAll('.word-token.selected').forEach(el => el.classList.remove('selected'));
-  document.querySelectorAll('.sentence-block.active-sentence').forEach(el => el.classList.remove('active-sentence'));
+  clearTimeout(drawerDismissTimer);
+  drawer.classList.remove('open', 'dragging', 'wave-out-left', 'wave-out-right');
+  drawer.style.transform = '';
+  drawer.style.opacity = '';
+  clearReaderSelections();
 }
 
-// --- Reading Progress ---
+function waveCloseDrawer(direction) {
+  clearTimeout(drawerDismissTimer);
+  drawer.classList.remove('dragging');
+  drawer.style.transform = '';
+  drawer.style.opacity = '';
+  drawer.classList.add(direction < 0 ? 'wave-out-left' : 'wave-out-right');
+  clearReaderSelections();
+
+  drawerDismissTimer = setTimeout(() => {
+    drawer.classList.remove('open', 'wave-out-left', 'wave-out-right');
+  }, 200);
+}
+
+// GPU-only flick-to-side diagonal wave dismiss + swipe down
+function setupDrawerSwipeDismiss() {
+  let startX = 0;
+  let startY = 0;
+  let startTime = 0;
+  let mode = null; // null | 'horizontal' | 'vertical'
+  let active = false;
+
+  function onStart(clientX, clientY, target) {
+    if (!drawer.classList.contains('open')) return;
+    if (target.closest('button')) return;
+    startX = clientX;
+    startY = clientY;
+    startTime = performance.now();
+    mode = null;
+    active = true;
+  }
+
+  function onMove(clientX, clientY, e) {
+    if (!active) return;
+    const dx = clientX - startX;
+    const dy = clientY - startY;
+
+    if (!mode) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dx) >= Math.abs(dy) * 0.85) {
+        mode = 'horizontal';
+        drawer.classList.add('dragging');
+      } else if (dy > 8 && drawer.scrollTop <= 0) {
+        mode = 'vertical';
+        drawer.classList.add('dragging');
+      } else {
+        active = false;
+        return;
+      }
+    }
+
+    if (mode === 'horizontal') {
+      if (e && e.cancelable) e.preventDefault();
+      const waveY = Math.abs(dx) * 0.24 + Math.max(0, dy * 0.35);
+      const rot = Math.max(-10, Math.min(10, dx * 0.032));
+      const fade = Math.max(0.25, 1 - Math.abs(dx) / 360);
+      drawer.style.transform = `translate3d(${dx}px, ${waveY}px, 0) rotate(${rot}deg)`;
+      drawer.style.opacity = String(fade);
+    } else if (mode === 'vertical' && dy > 0) {
+      if (e && e.cancelable) e.preventDefault();
+      const fade = Math.max(0.35, 1 - dy / 320);
+      drawer.style.transform = `translate3d(0, ${dy}px, 0)`;
+      drawer.style.opacity = String(fade);
+    }
+  }
+
+  function onEnd(clientX, clientY) {
+    if (!active) return;
+    active = false;
+    const dx = clientX - startX;
+    const dy = clientY - startY;
+    const dt = Math.max(1, performance.now() - startTime);
+    const vx = Math.abs(dx) / dt;
+    const vy = dy / dt;
+
+    if (mode === 'horizontal' && (Math.abs(dx) > 65 || vx > 0.38)) {
+      waveCloseDrawer(dx < 0 ? -1 : 1);
+    } else if (mode === 'vertical' && (dy > 60 || vy > 0.42)) {
+      closeDrawer();
+    } else if (mode) {
+      drawer.classList.remove('dragging');
+      drawer.style.transform = '';
+      drawer.style.opacity = '';
+    }
+    mode = null;
+  }
+
+  drawer.addEventListener('touchstart', (e) => {
+    const t = e.touches[0];
+    onStart(t.clientX, t.clientY, e.target);
+  }, { passive: true });
+  drawer.addEventListener('touchmove', (e) => {
+    const t = e.touches[0];
+    onMove(t.clientX, t.clientY, e);
+  }, { passive: false });
+  drawer.addEventListener('touchend', (e) => {
+    const t = e.changedTouches[0];
+    onEnd(t.clientX, t.clientY);
+  }, { passive: true });
+
+  // Pointer fallback for PC mouse testing
+  drawer.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    onStart(e.clientX, e.clientY, e.target);
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (active) onMove(e.clientX, e.clientY, e);
+  });
+  window.addEventListener('mouseup', (e) => {
+    if (active) onEnd(e.clientX, e.clientY);
+  });
+}
+
+// Hold a word briefly (220ms) and drag across words to translate a phrase
+let suppressNextClick = false;
+
+function setupPhraseSelection() {
+  const HOLD_MS = 220;
+  let holdTimer = null;
+  let startX = 0;
+  let startY = 0;
+  let selecting = false;
+  let anchorSentBlock = null;
+  let anchorWordIdx = -1;
+  let currentEndIdx = -1;
+
+  function highlightRange(sentBlock, idxA, idxB) {
+    const lo = Math.min(idxA, idxB);
+    const hi = Math.max(idxA, idxB);
+    sentBlock.querySelectorAll('.word-token').forEach(el => {
+      const wi = Number(el.dataset.wordIdx);
+      el.classList.toggle('phrase-selected', wi >= lo && wi <= hi);
+    });
+  }
+
+  function extractPhrase(sentBlock, idxA, idxB) {
+    const lo = Math.min(idxA, idxB);
+    const hi = Math.max(idxA, idxB);
+    const words = Array.from(sentBlock.querySelectorAll('.word-token'));
+    const startEl = words.find(el => Number(el.dataset.wordIdx) === lo);
+    const endEl = words.find(el => Number(el.dataset.wordIdx) === hi);
+    if (!startEl || !endEl) return '';
+
+    const range = document.createRange();
+    range.setStartBefore(startEl);
+    range.setEndAfter(endEl);
+    return range.toString().replace(/\s+/g, ' ').trim();
+  }
+
+  function cancelHold() {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+  }
+
+  function startTracking(clientX, clientY, target) {
+    const tokenEl = target.closest('.word-token');
+    if (!tokenEl) return;
+    const sentBlock = tokenEl.closest('.sentence-block');
+    if (!sentBlock) return;
+
+    startX = clientX;
+    startY = clientY;
+    anchorSentBlock = sentBlock;
+    anchorWordIdx = Number(tokenEl.dataset.wordIdx);
+    currentEndIdx = anchorWordIdx;
+
+    cancelHold();
+    holdTimer = setTimeout(() => {
+      selecting = true;
+      suppressNextClick = true;
+      clearTimeout(tapTimer);
+      tapCount = 0;
+      clearReaderSelections();
+      readerView.classList.add('selecting-phrase');
+      highlightRange(anchorSentBlock, anchorWordIdx, anchorWordIdx);
+      if (navigator.vibrate) navigator.vibrate(15);
+    }, HOLD_MS);
+  }
+
+  function moveTracking(clientX, clientY, e) {
+    if (!selecting) {
+      if (holdTimer && (Math.abs(clientX - startX) > 10 || Math.abs(clientY - startY) > 10)) {
+        cancelHold();
+      }
+      return;
+    }
+
+    if (e && e.cancelable) e.preventDefault();
+    const hit = document.elementFromPoint(clientX, clientY);
+    const tokenEl = hit && hit.closest ? hit.closest('.word-token') : null;
+    if (!tokenEl || tokenEl.closest('.sentence-block') !== anchorSentBlock) return;
+
+    const newIdx = Number(tokenEl.dataset.wordIdx);
+    if (newIdx !== currentEndIdx) {
+      currentEndIdx = newIdx;
+      highlightRange(anchorSentBlock, anchorWordIdx, currentEndIdx);
+    }
+  }
+
+  function endTracking() {
+    cancelHold();
+    if (!selecting) return;
+    selecting = false;
+    readerView.classList.remove('selecting-phrase');
+
+    const sentIdx = Number(anchorSentBlock.dataset.sentIdx);
+    const ch = currentBook && currentBook.chapters[currentChapterIndex];
+    const fullSentence = (ch && ch.sentences[sentIdx]) ? ch.sentences[sentIdx] : '';
+
+    if (anchorWordIdx === currentEndIdx) {
+      const singleEl = anchorSentBlock.querySelector(`.word-token[data-word-idx="${anchorWordIdx}"]`);
+      if (singleEl) openWordMode(singleEl.textContent, fullSentence, singleEl, anchorSentBlock);
+    } else {
+      const phrase = extractPhrase(anchorSentBlock, anchorWordIdx, currentEndIdx);
+      if (phrase) {
+        openSentenceMode(phrase, anchorSentBlock, 'Selected Phrase');
+      }
+    }
+
+    // Reset trailing click guard shortly after touchend
+    setTimeout(() => { suppressNextClick = false; }, 350);
+  }
+
+  readerContent.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    startTracking(t.clientX, t.clientY, e.target);
+  }, { passive: true });
+  readerContent.addEventListener('touchmove', (e) => {
+    const t = e.touches[0];
+    moveTracking(t.clientX, t.clientY, e);
+  }, { passive: false });
+  readerContent.addEventListener('touchend', endTracking, { passive: true });
+  readerContent.addEventListener('touchcancel', endTracking, { passive: true });
+
+  // Pointer/mouse support on PC
+  readerContent.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    startTracking(e.clientX, e.clientY, e.target);
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (selecting || holdTimer) moveTracking(e.clientX, e.clientY, e);
+  });
+  window.addEventListener('mouseup', () => {
+    if (selecting || holdTimer) endTracking();
+  });
+}
+
+// --- Reading Progress (exact first visible sentence + scrollPct) ---
 function handleScrollProgress() {
   if (!currentBook) return;
-  const maxScroll = readerView.scrollHeight - readerView.clientHeight;
+  const maxScroll = Math.max(0, readerView.scrollHeight - readerView.clientHeight);
   const scrollPct = maxScroll > 0 ? readerView.scrollTop / maxScroll : 0;
-  
+
+  let topSentIdx = currentPageIndex * SENTENCES_PER_PAGE;
+  const headerOffset = 62;
+  const cutoffY = readerView.getBoundingClientRect().top + headerOffset;
+  const blocks = readerContent.querySelectorAll('.sentence-block');
+  for (const b of blocks) {
+    const rect = b.getBoundingClientRect();
+    if (rect.bottom > cutoffY + 4) {
+      topSentIdx = Number(b.dataset.sentIdx);
+      break;
+    }
+  }
+
   updateProgressBar();
-  saveProgress(currentBook.id, currentChapterIndex, currentPageIndex * SENTENCES_PER_PAGE, scrollPct);
+  saveProgress(currentBook.id, currentChapterIndex, topSentIdx, scrollPct);
 }
 
 function updateProgressBar() {

@@ -134,9 +134,9 @@
   </main>
 
   <!-- Translation Bottom Drawer -->
-  <aside class="translation-drawer" id="translation-drawer">
+  <aside class="translation-drawer" id="translation-drawer" aria-hidden="true">
     <!-- MODE 1: SINGLE WORD TRANSLATION -->
-    <div id="drawer-word-mode">
+    <div id="drawer-word-mode" class="drawer-mode-pane">
       <div class="drawer-header">
         <div class="drawer-word-title">
           <span id="tr-word">Wort</span>
@@ -165,36 +165,34 @@
         </div>
       </div>
 
-      <!-- Original German sentence context (untranslated) -->
-      <div class="drawer-context-sentence" id="tr-context-sentence"></div>
+      <div class="drawer-scroll-body">
+        <!-- Original German sentence context (untranslated) -->
+        <div class="drawer-context-sentence" id="tr-context-sentence"></div>
 
-      <!-- 1. English Translation Box (English 1st as requested) -->
-      <div class="lang-translation-box">
-        <div class="lang-header">
-          <span class="lang-flag">🇬🇧</span> English
+        <!-- 1. English Translation Box (English 1st as requested) -->
+        <div class="lang-translation-box">
+          <div class="lang-header">
+            <span class="lang-flag">🇬🇧</span> English
+          </div>
+          <div class="lang-primary" id="tr-en-primary">…</div>
+          <div class="lang-synonyms" id="tr-en-synonyms"></div>
+          <div class="pos-categories" id="tr-en-categories"></div>
         </div>
-        <div class="lang-primary" id="tr-en-primary">
-          <span class="spinner"></span>
-        </div>
-        <div class="lang-synonyms" id="tr-en-synonyms"></div>
-        <div class="pos-categories" id="tr-en-categories"></div>
-      </div>
 
-      <!-- 2. Polish Translation Box (Polish 2nd as requested) -->
-      <div class="lang-translation-box" style="margin-bottom:0;">
-        <div class="lang-header">
-          <span class="lang-flag">🇵🇱</span> Polski
+        <!-- 2. Polish Translation Box (Polish 2nd as requested) -->
+        <div class="lang-translation-box" style="margin-bottom:0;">
+          <div class="lang-header">
+            <span class="lang-flag">🇵🇱</span> Polski
+          </div>
+          <div class="lang-primary" id="tr-pl-primary">…</div>
+          <div class="lang-synonyms" id="tr-pl-synonyms"></div>
+          <div class="pos-categories" id="tr-pl-categories"></div>
         </div>
-        <div class="lang-primary" id="tr-pl-primary">
-          <span class="spinner"></span>
-        </div>
-        <div class="lang-synonyms" id="tr-pl-synonyms"></div>
-        <div class="pos-categories" id="tr-pl-categories"></div>
       </div>
     </div>
 
     <!-- MODE 2: SENTENCE / PHRASE TRANSLATION ONLY -->
-    <div id="drawer-sentence-mode" style="display:none;">
+    <div id="drawer-sentence-mode" class="drawer-mode-pane" style="display:none;">
       <div class="drawer-header">
         <div style="font-size:0.95rem; font-weight:700; color:var(--text-main); display:flex; align-items:center; gap:8px;">
           <span id="sent-mode-label">Sentence Context</span>
@@ -215,21 +213,19 @@
         </div>
       </div>
 
-      <div class="sentence-orig-preview" id="sent-orig-text"></div>
-      
-      <!-- English Sentence (First) -->
-      <div class="lang-translation-box">
-        <div class="lang-header"><span class="lang-flag">🇬🇧</span> English</div>
-        <div class="lang-primary" id="sent-en-text" style="font-size:1.02rem; font-weight:500;">
-          <span class="spinner"></span>
+      <div class="drawer-scroll-body">
+        <div class="sentence-orig-preview" id="sent-orig-text"></div>
+        
+        <!-- English Sentence (First) -->
+        <div class="lang-translation-box">
+          <div class="lang-header"><span class="lang-flag">🇬🇧</span> English</div>
+          <div class="lang-primary" id="sent-en-text" style="font-size:1.02rem; font-weight:500;">…</div>
         </div>
-      </div>
 
-      <!-- Polish Sentence (Second) -->
-      <div class="lang-translation-box" style="margin-bottom:0;">
-        <div class="lang-header"><span class="lang-flag">🇵🇱</span> Polski</div>
-        <div class="lang-primary" id="sent-pl-text" style="font-size:1.02rem; font-weight:500;">
-          <span class="spinner"></span>
+        <!-- Polish Sentence (Second) -->
+        <div class="lang-translation-box" style="margin-bottom:0;">
+          <div class="lang-header"><span class="lang-flag">🇵🇱</span> Polski</div>
+          <div class="lang-primary" id="sent-pl-text" style="font-size:1.02rem; font-weight:500;">…</div>
         </div>
       </div>
     </div>

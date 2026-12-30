@@ -219,6 +219,36 @@ export async function getProgress(bookId) {
 }
 
 // --- Translation Caching ---
+export async function getAllCachedWords() {
+  const db = await getDB();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction('word_cache', 'readonly');
+      const req = tx.objectStore('word_cache').getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+export async function getAllCachedSentences() {
+  const db = await getDB();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction('sentence_cache', 'readonly');
+      const req = tx.objectStore('sentence_cache').getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
 export async function getCachedWord(word) {
   const key = word.trim().toLowerCase();
   const db = await getDB();

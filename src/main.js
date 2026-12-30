@@ -1,6 +1,13 @@
 import './styles/reader.css';
 import { parseEpub, tokenizeSentence, PARSE_VERSION } from './reader.js';
-import { translateWord, translateSentence, cleanToken } from './dictionary.js';
+import {
+  translateWord,
+  translateSentence,
+  cleanToken,
+  warmTranslationCaches,
+  getCachedWordSync,
+  getCachedSentenceSync
+} from './dictionary.js';
 import { speakGerman, stopSpeech, getSpeechRate, setSpeechRate } from './tts.js';
 import {
   saveBook,
@@ -208,6 +215,8 @@ async function init() {
   wordTagsMap = await getAllWordTags();
 
   wireEvents();
+  // Preload cached words & sentences into RAM in parallel so repeat taps render on frame 0
+  warmTranslationCaches();
   await loadLibrary();
 
   // Auto-open the last opened book on app startup (uses cached parsed chapters)
@@ -1005,6 +1014,11 @@ function handleWordTap(rawWord, sentenceText, tokenEl, sentBlock) {
   tapCount++;
   clearTimeout(tapTimer);
 
+  // Start prefetching on tap 1 so uncached words don't waste the multi-tap window
+  if (tapCount === 1 && !getCachedWordSync(rawWord)) {
+    translateWord(rawWord).catch(() => {});
+  }
+
   tapTimer = setTimeout(() => {
     if (tapCount === 1) {
       // SINGLE TAP -> Open Word Translation
@@ -1018,7 +1032,7 @@ function handleWordTap(rawWord, sentenceText, tokenEl, sentBlock) {
       handleTripleTap(rawWord, sentenceText);
     }
     tapCount = 0;
-  }, 260);
+  }, 220);
 }
 
 // Double tap: ANY tagged word (yellow OR green) reverses to neutral!
@@ -1079,6 +1093,30 @@ function updateWordDomTags(word, status) {
 
 // --- Translation Drawer Modes ---
 
+function fillWordDrawerResult(wordRes) {
+  trEnPrimary.classList.remove('lang-loading');
+  trPlPrimary.classList.remove('lang-loading');
+
+  // 1. English Results (First)
+  trEnPrimary.textContent = wordRes.en.primary || '[No translation]';
+  trEnSynonyms.innerHTML = (wordRes.en.synonyms && wordRes.en.synonyms.length > 0)
+    ? `<span>Synonyms:</span> ${wordRes.en.synonyms.join(', ')}`
+    : '';
+  renderCategories(wordRes.en.categories, trEnCategories);
+
+  // 2. Polish Results (Second)
+  trPlPrimary.textContent = wordRes.pl.primary || '[Brak tłumaczenia]';
+  trPlSynonyms.innerHTML = (wordRes.pl.synonyms && wordRes.pl.synonyms.length > 0)
+    ? `<span>Synonimy:</span> ${wordRes.pl.synonyms.join(', ')}`
+    : '';
+  renderCategories(wordRes.pl.categories, trPlCategories);
+
+  if (wordRes.pos) {
+    trPos.textContent = wordRes.pos;
+    trPos.style.display = 'inline-block';
+  }
+}
+
 // 1. Word Mode (Shows word, TTS, translate-sentence icon, X, German sentence context, English 1st, Polish 2nd)
 async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
   const word = cleanToken(rawWord);
@@ -1095,9 +1133,11 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
   activeWord = word;
   activeSentence = sentenceText;
 
-  // Switch Drawer to Word Mode
-  drawerWordMode.style.display = 'block';
+  // Switch Drawer to Word Mode (flex so header pins and body scrolls inside fixed sheet)
+  drawerWordMode.style.display = 'flex';
   drawerSentenceMode.style.display = 'none';
+  const scrollBody = drawerWordMode.querySelector('.drawer-scroll-body');
+  if (scrollBody) scrollBody.scrollTop = 0;
 
   trWord.textContent = word;
   trPos.style.display = 'none';
@@ -1115,11 +1155,22 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
     }
   }
 
-  trEnPrimary.innerHTML = '<span class="spinner"></span>';
+  // Fast path: synchronous RAM cache hit populates DOM BEFORE frame 0 of the slide!
+  const ramHit = getCachedWordSync(word);
+  if (ramHit) {
+    fillWordDrawerResult(ramHit);
+    openDrawer();
+    return;
+  }
+
+  // Uncached: lightweight placeholder while in-flight request finishes
+  trEnPrimary.textContent = '…';
+  trEnPrimary.classList.add('lang-loading');
   trEnSynonyms.textContent = '';
   trEnCategories.innerHTML = '';
 
-  trPlPrimary.innerHTML = '<span class="spinner"></span>';
+  trPlPrimary.textContent = '…';
+  trPlPrimary.classList.add('lang-loading');
   trPlSynonyms.textContent = '';
   trPlCategories.innerHTML = '';
 
@@ -1128,30 +1179,12 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
 
   try {
     const wordRes = await wordPromise;
-    // Wait for slide-up transition to finish so the drawer never reflows mid-animation
-    await waitForDrawerSlide();
     if (wordRes && activeWord === word) {
-      // 1. English Results (First)
-      trEnPrimary.textContent = wordRes.en.primary || '[No translation]';
-      if (wordRes.en.synonyms && wordRes.en.synonyms.length > 0) {
-        trEnSynonyms.innerHTML = `<span>Synonyms:</span> ${wordRes.en.synonyms.join(', ')}`;
-      }
-      renderCategories(wordRes.en.categories, trEnCategories);
-
-      // 2. Polish Results (Second)
-      trPlPrimary.textContent = wordRes.pl.primary || '[Brak tłumaczenia]';
-      if (wordRes.pl.synonyms && wordRes.pl.synonyms.length > 0) {
-        trPlSynonyms.innerHTML = `<span>Synonimy:</span> ${wordRes.pl.synonyms.join(', ')}`;
-      }
-      renderCategories(wordRes.pl.categories, trPlCategories);
-
-      if (wordRes.pos) {
-        trPos.textContent = wordRes.pos;
-        trPos.style.display = 'inline-block';
-      }
+      fillWordDrawerResult(wordRes);
     }
   } catch (err) {
-    await waitForDrawerSlide();
+    trEnPrimary.classList.remove('lang-loading');
+    trPlPrimary.classList.remove('lang-loading');
     trEnPrimary.textContent = '[Connection error]';
     trPlPrimary.textContent = '[Błąd połączenia]';
   }
@@ -1172,25 +1205,43 @@ async function openSentenceMode(sentenceText, sentBlock = null, label = 'Sentenc
 
   // Switch Drawer to Sentence/Phrase Mode
   drawerWordMode.style.display = 'none';
-  drawerSentenceMode.style.display = 'block';
+  drawerSentenceMode.style.display = 'flex';
+  const scrollBody = drawerSentenceMode.querySelector('.drawer-scroll-body');
+  if (scrollBody) scrollBody.scrollTop = 0;
   if (sentModeLabel) sentModeLabel.textContent = label;
 
   sentOrigText.textContent = `"${sentenceText}"`;
-  sentEnText.innerHTML = '<span class="spinner"></span>';
-  sentPlText.innerHTML = '<span class="spinner"></span>';
+
+  // Fast path: synchronous RAM cache hit populates DOM BEFORE frame 0 of the slide!
+  const ramHit = getCachedSentenceSync(sentenceText);
+  if (ramHit) {
+    sentEnText.classList.remove('lang-loading');
+    sentPlText.classList.remove('lang-loading');
+    sentEnText.textContent = ramHit.en;
+    sentPlText.textContent = ramHit.pl;
+    openDrawer();
+    return;
+  }
+
+  sentEnText.textContent = '…';
+  sentEnText.classList.add('lang-loading');
+  sentPlText.textContent = '…';
+  sentPlText.classList.add('lang-loading');
 
   const sentPromise = translateSentence(sentenceText);
   openDrawer();
 
   try {
     const sentRes = await sentPromise;
-    await waitForDrawerSlide();
     if (sentRes && activeSentence === sentenceText) {
+      sentEnText.classList.remove('lang-loading');
+      sentPlText.classList.remove('lang-loading');
       sentEnText.textContent = sentRes.en;
       sentPlText.textContent = sentRes.pl;
     }
   } catch (err) {
-    await waitForDrawerSlide();
+    sentEnText.classList.remove('lang-loading');
+    sentPlText.classList.remove('lang-loading');
     sentEnText.textContent = '[Sentence error]';
     sentPlText.textContent = '[Błąd zdania]';
   }
@@ -1213,34 +1264,27 @@ function renderCategories(categories, containerEl) {
 }
 
 let drawerDismissTimer = null;
-let drawerAnimEndTime = 0;
 
-function waitForDrawerSlide() {
-  const remaining = drawerAnimEndTime - performance.now();
-  if (remaining <= 0) return Promise.resolve();
-  return new Promise(resolve => setTimeout(resolve, remaining));
+function resetDrawerToHidden() {
+  drawer.classList.add('dragging');
+  drawer.classList.remove('open', 'wave-out-left', 'wave-out-right');
+  drawer.style.transform = '';
+  drawer.style.opacity = '';
+  drawer.setAttribute('aria-hidden', 'true');
+  void drawer.offsetHeight;
+  drawer.classList.remove('dragging');
 }
 
 function openDrawer() {
   clearTimeout(drawerDismissTimer);
-  const wasOpen = drawer.classList.contains('open') &&
-    !drawer.classList.contains('wave-out-left') &&
-    !drawer.classList.contains('wave-out-right');
-
-  drawer.classList.remove('wave-out-left', 'wave-out-right', 'dragging');
+  if (drawer.classList.contains('wave-out-left') || drawer.classList.contains('wave-out-right')) {
+    resetDrawerToHidden();
+  }
+  drawer.classList.remove('dragging');
   drawer.style.transform = '';
   drawer.style.opacity = '';
-
-  if (wasOpen) {
-    drawerAnimEndTime = 0;
-    return;
-  }
-
-  drawerAnimEndTime = performance.now() + 205;
-  // Separate layout from transition start so frame 0 isn't dropped
-  requestAnimationFrame(() => {
-    drawer.classList.add('open');
-  });
+  drawer.setAttribute('aria-hidden', 'false');
+  drawer.classList.add('open');
 }
 
 function clearReaderSelections() {
@@ -1257,6 +1301,7 @@ function closeDrawer() {
   drawer.classList.remove('open', 'dragging', 'wave-out-left', 'wave-out-right');
   drawer.style.transform = '';
   drawer.style.opacity = '';
+  drawer.setAttribute('aria-hidden', 'true');
   clearReaderSelections();
 }
 
@@ -1269,8 +1314,8 @@ function waveCloseDrawer(direction) {
   clearReaderSelections();
 
   drawerDismissTimer = setTimeout(() => {
-    drawer.classList.remove('open', 'wave-out-left', 'wave-out-right');
-  }, 200);
+    resetDrawerToHidden();
+  }, 210);
 }
 
 // GPU-only flick-to-side diagonal wave dismiss + swipe down
@@ -1280,6 +1325,13 @@ function setupDrawerSwipeDismiss() {
   let startTime = 0;
   let mode = null; // null | 'horizontal' | 'vertical'
   let active = false;
+  let startedInHeader = false;
+
+  function getActiveScrollTop() {
+    const pane = drawerSentenceMode.style.display === 'flex' ? drawerSentenceMode : drawerWordMode;
+    const body = pane ? pane.querySelector('.drawer-scroll-body') : null;
+    return body ? body.scrollTop : 0;
+  }
 
   function onStart(clientX, clientY, target) {
     if (!drawer.classList.contains('open')) return;
@@ -1287,6 +1339,7 @@ function setupDrawerSwipeDismiss() {
     startX = clientX;
     startY = clientY;
     startTime = performance.now();
+    startedInHeader = Boolean(target.closest('.drawer-header'));
     mode = null;
     active = true;
   }
@@ -1301,7 +1354,7 @@ function setupDrawerSwipeDismiss() {
       if (Math.abs(dx) >= Math.abs(dy) * 0.85) {
         mode = 'horizontal';
         drawer.classList.add('dragging');
-      } else if (dy > 8 && drawer.scrollTop <= 0) {
+      } else if (dy > 8 && (startedInHeader || getActiveScrollTop() <= 0)) {
         mode = 'vertical';
         drawer.classList.add('dragging');
       } else {
@@ -1729,6 +1782,7 @@ async function handleImportBackup(e) {
     }
 
     wordTagsMap = await getAllWordTags();
+    await warmTranslationCaches();
     if (currentBook) renderPage();
     if (backupStatus) {
       const tagCount = Array.isArray(payload.word_tags) ? payload.word_tags.length : 0;

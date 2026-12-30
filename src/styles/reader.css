@@ -431,52 +431,62 @@ body {
   transform: scale(0.95);
 }
 
-/* Bottom Translation Drawer (GPU-only transform slide for consistent 60/120fps) */
+/* Bottom Translation Drawer — fixed height so arriving text NEVER resizes or jumps the sheet */
 .translation-drawer {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
+  height: clamp(320px, 46vh, 420px);
+  height: clamp(320px, 46dvh, 420px);
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
   border-top: 1px solid var(--border-active);
-  box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.2);
   border-top-left-radius: var(--radius-lg);
   border-top-right-radius: var(--radius-lg);
   padding: 10px 14px calc(10px + var(--safe-bottom));
   z-index: 200;
-  transform: translate3d(0, 106%, 0);
-  transition: transform 0.16s cubic-bezier(0.4, 0, 1, 1);
+  transform: translate3d(0, 104%, 0);
+  transition: transform 0.18s cubic-bezier(0.4, 0, 1, 1);
   will-change: transform;
   backface-visibility: hidden;
-  max-height: 68vh;
-  overflow-y: auto;
-  touch-action: pan-y;
-  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+  contain: size layout style;
 }
 
 .translation-drawer.open {
-  visibility: visible;
+  pointer-events: auto;
   transform: translate3d(0, 0, 0);
-  transition: transform 0.19s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .translation-drawer.dragging {
-  visibility: visible;
+  pointer-events: auto;
   transition: none !important;
 }
 
 .translation-drawer.wave-out-left {
-  visibility: visible;
+  pointer-events: none;
   transform: translate3d(-112%, 38%, 0) rotate(-9deg);
   opacity: 0;
-  transition: transform 0.19s cubic-bezier(0.32, 0, 0.67, 0), opacity 0.16s ease;
+  transition: transform 0.2s cubic-bezier(0.32, 0, 0.67, 0), opacity 0.17s ease;
 }
 
 .translation-drawer.wave-out-right {
-  visibility: visible;
+  pointer-events: none;
   transform: translate3d(112%, 38%, 0) rotate(9deg);
   opacity: 0;
-  transition: transform 0.19s cubic-bezier(0.32, 0, 0.67, 0), opacity 0.16s ease;
+  transition: transform 0.2s cubic-bezier(0.32, 0, 0.67, 0), opacity 0.17s ease;
+}
+
+.drawer-mode-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
 }
 
 .drawer-header {
@@ -485,6 +495,27 @@ body {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 8px;
+  flex-shrink: 0;
+  touch-action: none;
+}
+
+.drawer-scroll-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+
+.lang-loading {
+  color: var(--text-faint);
+  animation: pulseOpacity 0.9s ease-in-out infinite alternate;
+}
+
+@keyframes pulseOpacity {
+  from { opacity: 0.35; }
+  to { opacity: 0.9; }
 }
 
 .drawer-header-actions {

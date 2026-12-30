@@ -1,17 +1,21 @@
 import './styles/reader.css';
-import { parseEpub, tokenizeSentence } from './reader.js';
+import { parseEpub, tokenizeSentence, PARSE_VERSION } from './reader.js';
 import { translateWord, translateSentence, cleanToken } from './dictionary.js';
-import { speakGerman, stopSpeech } from './tts.js';
+import { speakGerman, stopSpeech, getSpeechRate, setSpeechRate } from './tts.js';
 import {
   saveBook,
   getAllBooks,
   getBookData,
   deleteBook,
+  saveParsedBook,
+  getParsedBook,
   saveProgress,
   getProgress,
   setWordTag,
   deleteWordTag,
-  getAllWordTags
+  getAllWordTags,
+  exportBackupData,
+  importBackupData
 } from './storage.js';
 
 // --- State ---
@@ -141,6 +145,51 @@ let quizCards = [];
 let quizCurrentIndex = 0;
 let pendingNextAction = null;
 
+// --- New Feature DOM Elements ---
+const btnSearch = document.getElementById('btn-search');
+const btnReadPage = document.getElementById('btn-read-page');
+const readPageIcon = document.getElementById('read-page-icon');
+const btnSettings = document.getElementById('btn-settings');
+
+// Go to Page Modal
+const jumpPageModal = document.getElementById('jump-page-modal');
+const btnCloseJump = document.getElementById('btn-close-jump');
+const btnCancelJump = document.getElementById('btn-cancel-jump');
+const btnConfirmJump = document.getElementById('btn-confirm-jump');
+const jumpSlider = document.getElementById('jump-slider');
+const jumpInputNumber = document.getElementById('jump-input-number');
+const jumpPreviewPage = document.getElementById('jump-preview-page');
+const jumpPreviewChapter = document.getElementById('jump-preview-chapter');
+
+// Settings Modal
+const settingsModal = document.getElementById('settings-modal');
+const btnCloseSettings = document.getElementById('btn-close-settings');
+const btnDoneSettings = document.getElementById('btn-done-settings');
+const pickerColorLearned = document.getElementById('picker-color-learned');
+const pickerColorLearning = document.getElementById('picker-color-learning');
+const swatchesLearned = document.getElementById('swatches-learned');
+const swatchesLearning = document.getElementById('swatches-learning');
+const fontSizeGroup = document.getElementById('font-size-group');
+const lblFontSize = document.getElementById('lbl-font-size');
+const ttsSpeedGroup = document.getElementById('tts-speed-group');
+const lblTtsSpeed = document.getElementById('lbl-tts-speed');
+const btnExportBackup = document.getElementById('btn-export-backup');
+const btnImportBackup = document.getElementById('btn-import-backup');
+const importBackupInput = document.getElementById('import-backup-input');
+const backupStatus = document.getElementById('backup-status');
+
+// Search Modal
+const searchModal = document.getElementById('search-modal');
+const btnCloseSearch = document.getElementById('btn-close-search');
+const searchInput = document.getElementById('search-input');
+const btnRunSearch = document.getElementById('btn-run-search');
+const searchStatus = document.getElementById('search-status');
+const searchResultsList = document.getElementById('search-results-list');
+
+// Auto-read page state
+let isAutoReading = false;
+let autoReadToken = 0;
+
 // Translation SVG Icon (Bilingual A / 文 Glyph)
 const TRANSLATE_ICON_SVG = `
   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -153,6 +202,7 @@ const TRANSLATE_ICON_SVG = `
 // --- Initialization ---
 async function init() {
   applyTheme(currentTheme);
+  applySavedPreferences();
   chkQuizEnabled.checked = quizEnabled;
   updateQuizFreqButtons();
   wordTagsMap = await getAllWordTags();
@@ -160,14 +210,19 @@ async function init() {
   wireEvents();
   await loadLibrary();
 
-  // Auto-open the last opened book on app startup
+  // Auto-open the last opened book on app startup (uses cached parsed chapters)
   const lastBookId = localStorage.getItem('kika_last_book_id');
   if (lastBookId) {
-    const exists = await getBookData(lastBookId).catch(() => null);
-    if (exists && exists.data) {
+    const cached = await getParsedBook(lastBookId);
+    if (cached) {
       await openBook(lastBookId);
     } else {
-      localStorage.removeItem('kika_last_book_id');
+      const exists = await getBookData(lastBookId).catch(() => null);
+      if (exists && exists.data) {
+        await openBook(lastBookId);
+      } else {
+        localStorage.removeItem('kika_last_book_id');
+      }
     }
   }
 }
@@ -200,7 +255,7 @@ function applyTheme(theme) {
   currentTheme = theme;
   document.body.setAttribute('data-theme', theme);
   localStorage.setItem('kika_theme', theme);
-  
+
   if (theme === 'dark') {
     themeIcon.innerHTML = '<path d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"/>';
     btnTheme.title = 'Current: Dark Mode (Click for Light)';
@@ -225,13 +280,66 @@ function wireEvents() {
 
   // Chapter Modal Toggle
   btnChapters.addEventListener('click', () => chapterModal.classList.add('open'));
-  pageIndicator.addEventListener('click', () => chapterModal.classList.add('open'));
   if (btnCloseChapters) {
     btnCloseChapters.addEventListener('click', () => chapterModal.classList.remove('open'));
   }
   chapterModal.addEventListener('click', (e) => {
     if (e.target === chapterModal) chapterModal.classList.remove('open');
   });
+
+  // Go to Page Modal (clicking page counter at bottom)
+  pageIndicator.addEventListener('click', openJumpPageModal);
+  if (btnCloseJump) btnCloseJump.addEventListener('click', () => jumpPageModal.classList.remove('open'));
+  if (btnCancelJump) btnCancelJump.addEventListener('click', () => jumpPageModal.classList.remove('open'));
+  if (jumpPageModal) {
+    jumpPageModal.addEventListener('click', (e) => {
+      if (e.target === jumpPageModal) jumpPageModal.classList.remove('open');
+    });
+  }
+  if (jumpSlider) {
+    jumpSlider.addEventListener('input', () => {
+      const p = Number(jumpSlider.value);
+      jumpInputNumber.value = p;
+      updateJumpPreview(p);
+    });
+  }
+  if (jumpInputNumber) {
+    jumpInputNumber.addEventListener('input', () => {
+      if (!currentBook) return;
+      const clamped = Math.max(1, Math.min(currentBook.totalBookPages, Number(jumpInputNumber.value) || 1));
+      jumpSlider.value = clamped;
+      updateJumpPreview(clamped);
+    });
+  }
+  if (btnConfirmJump) {
+    btnConfirmJump.addEventListener('click', () => {
+      if (!currentBook) return;
+      const target = Math.max(1, Math.min(currentBook.totalBookPages, Number(jumpInputNumber.value) || 1));
+      jumpToGlobalPage(target);
+      jumpPageModal.classList.remove('open');
+    });
+  }
+
+  // Search Modal
+  if (btnSearch) btnSearch.addEventListener('click', openSearchModal);
+  if (btnCloseSearch) btnCloseSearch.addEventListener('click', () => searchModal.classList.remove('open'));
+  if (searchModal) {
+    searchModal.addEventListener('click', (e) => {
+      if (e.target === searchModal) searchModal.classList.remove('open');
+    });
+  }
+  if (btnRunSearch) btnRunSearch.addEventListener('click', runBookSearch);
+  if (searchInput) {
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runBookSearch();
+    });
+  }
+
+  // Auto-read current page
+  if (btnReadPage) btnReadPage.addEventListener('click', toggleAutoReadPage);
+
+  // Settings Modal & Customizations
+  wireSettingsEvents();
 
   // Page Navigation buttons (bottom & top)
   btnPrevChapter.addEventListener('click', prevPage);
@@ -271,6 +379,58 @@ function wireEvents() {
       }
     }
   }, { passive: true });
+
+  // Single delegated click handler for the reader (replaces hundreds of per-word listeners)
+  readerContent.addEventListener('click', (e) => {
+    const expandBtn = e.target.closest('.sentence-expand-btn');
+    if (expandBtn) {
+      e.stopPropagation();
+      const sentBlock = expandBtn.closest('.sentence-block');
+      if (!sentBlock) return;
+      const sentIdx = Number(sentBlock.dataset.sentIdx);
+      const ch = currentBook && currentBook.chapters[currentChapterIndex];
+      const sent = ch && ch.sentences[sentIdx];
+      if (sent) openSentenceMode(sent, sentBlock);
+      return;
+    }
+
+    const tokenEl = e.target.closest('.word-token');
+    if (tokenEl) {
+      e.stopPropagation();
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
+      const sentBlock = tokenEl.closest('.sentence-block');
+      if (!sentBlock) return;
+      const sentIdx = Number(sentBlock.dataset.sentIdx);
+      const ch = currentBook && currentBook.chapters[currentChapterIndex];
+      const sent = ch && ch.sentences[sentIdx];
+      if (sent) handleWordTap(tokenEl.textContent, sent, tokenEl, sentBlock);
+      return;
+    }
+
+    const sentBlock = e.target.closest('.sentence-block');
+    if (sentBlock) {
+      const globalSentIdx = Number(sentBlock.dataset.sentIdx);
+      if (sentTapTargetIdx !== globalSentIdx) {
+        sentTapTargetIdx = globalSentIdx;
+        sentTapCount = 0;
+      }
+      sentTapCount++;
+      clearTimeout(sentTapTimer);
+      if (sentTapCount >= 3) {
+        sentTapCount = 0;
+        sentTapTargetIdx = -1;
+        toggleTempBookmark(globalSentIdx, sentBlock);
+        return;
+      }
+      sentTapTimer = setTimeout(() => {
+        sentTapCount = 0;
+        sentTapTargetIdx = -1;
+      }, 360);
+    }
+  });
 
   // Close Drawer buttons
   if (btnCloseDrawer) btnCloseDrawer.addEventListener('click', closeDrawer);
@@ -409,8 +569,9 @@ async function handleEpubUpload(e) {
     const bookId = 'book_' + Date.now();
 
     await saveBook(bookId, bookData.title, bookData.author, arrayBuffer);
+    await saveParsedBook(bookId, bookData, PARSE_VERSION);
     await loadLibrary();
-    await openBook(bookId);
+    await openBook(bookId, bookData);
   } catch (err) {
     alert('Failed to parse EPUB: ' + err.message);
     console.error(err);
@@ -426,19 +587,40 @@ async function handleEpubUpload(e) {
   }
 }
 
-async function openBook(bookId) {
-  const record = await getBookData(bookId);
-  if (!record || !record.data) {
-    alert('Book data not found');
-    return;
+async function openBook(bookId, preParsedBook = null) {
+  let parsed = preParsedBook;
+
+  // Fast path: load cached parsed chapters (skips ZIP unzipping & DOMParser on startup)
+  if (!parsed) {
+    const cached = await getParsedBook(bookId);
+    if (cached && cached.parseVersion === PARSE_VERSION && Array.isArray(cached.chapters)) {
+      parsed = cached;
+    }
+  }
+
+  // Fallback: unzip & parse once from raw EPUB, then cache it
+  if (!parsed) {
+    const record = await getBookData(bookId);
+    if (!record || !record.data) {
+      alert('Book data not found');
+      return;
+    }
+    try {
+      parsed = await parseEpub(record.data);
+      saveParsedBook(bookId, parsed, PARSE_VERSION);
+    } catch (err) {
+      alert('Error loading book: ' + err.message);
+      console.error(err);
+      return;
+    }
   }
 
   try {
-    currentBook = await parseEpub(record.data);
+    currentBook = parsed;
     currentBook.id = bookId;
 
     // Calculate total pages across entire book
-    currentBook.chapterPageCounts = currentBook.chapters.map(ch => 
+    currentBook.chapterPageCounts = currentBook.chapters.map(ch =>
       Math.max(1, Math.ceil(ch.sentences.length / SENTENCES_PER_PAGE))
     );
     currentBook.totalBookPages = currentBook.chapterPageCounts.reduce((a, b) => a + b, 0);
@@ -446,6 +628,8 @@ async function openBook(bookId) {
     headerTitle.textContent = currentBook.title;
     btnChapters.style.display = 'flex';
     topNavArrows.style.display = 'flex';
+    if (btnSearch) btnSearch.style.display = 'flex';
+    if (btnReadPage) btnReadPage.style.display = 'flex';
 
     buildChapterMenu();
 
@@ -499,6 +683,7 @@ function restoreScrollPosition(targetSentIdx, fallbackPct) {
 }
 
 function showLibrary() {
+  stopAutoReadPage();
   stopSpeech();
   closeDrawer();
   currentBook = null;
@@ -506,6 +691,8 @@ function showLibrary() {
   libraryView.style.display = 'block';
   btnChapters.style.display = 'none';
   topNavArrows.style.display = 'none';
+  if (btnSearch) btnSearch.style.display = 'none';
+  if (btnReadPage) btnReadPage.style.display = 'none';
   headerTitle.textContent = 'Kika Reader';
   progressBar.style.width = '0%';
   loadLibrary();
@@ -518,6 +705,7 @@ function buildChapterMenu() {
     item.className = 'chapter-item' + (idx === currentChapterIndex ? ' active' : '');
     item.textContent = ch.title;
     item.addEventListener('click', () => {
+      stopAutoReadPage();
       currentChapterIndex = idx;
       currentPageIndex = 0;
       renderPage();
@@ -549,7 +737,7 @@ function nextPage() {
     });
   });
 
-  const yellowOnPage = Object.values(wordTagsMap).filter(t => 
+  const yellowOnPage = Object.values(wordTagsMap).filter(t =>
     t.status === 'learning' && pageWords.has(t.word)
   );
 
@@ -569,7 +757,7 @@ function nextPage() {
         if (t.type === 'word') chapterWords.add(cleanToken(t.text).toLowerCase());
       });
     });
-    const yellowInChapter = Object.values(wordTagsMap).filter(t => 
+    const yellowInChapter = Object.values(wordTagsMap).filter(t =>
       t.status === 'learning' && chapterWords.has(t.word)
     );
     if (yellowInChapter.length > 0) {
@@ -583,6 +771,7 @@ function nextPage() {
 }
 
 function executeAdvancePage() {
+  stopAutoReadPage();
   const ch = currentBook.chapters[currentChapterIndex];
   const totalPagesInCh = currentBook.chapterPageCounts[currentChapterIndex];
 
@@ -603,6 +792,7 @@ function executeAdvancePage() {
 
 function prevPage() {
   if (!currentBook) return;
+  stopAutoReadPage();
 
   if (currentPageIndex > 0) {
     currentPageIndex--;
@@ -694,14 +884,14 @@ function renderPage() {
   const totalPagesInCh = currentBook.chapterPageCounts[currentChapterIndex];
   currentPageIndex = Math.min(currentPageIndex, totalPagesInCh - 1);
 
-  readerContent.innerHTML = '';
+  const frag = document.createDocumentFragment();
 
   // Chapter Header (shown on page 1 of chapter)
   if (currentPageIndex === 0) {
     const h = document.createElement('div');
     h.className = 'chapter-header';
     h.textContent = ch.title;
-    readerContent.appendChild(h);
+    frag.appendChild(h);
   }
 
   // Slice sentences for the current page
@@ -724,27 +914,6 @@ function renderPage() {
       sentBlock.classList.add('temp-bookmark');
     }
 
-    // Triple-tap on sentence background space (not words/buttons) toggles temporary red bookmark
-    sentBlock.addEventListener('click', (e) => {
-      if (e.target.closest('.word-token') || e.target.closest('.sentence-expand-btn')) return;
-      if (sentTapTargetIdx !== globalSentIdx) {
-        sentTapTargetIdx = globalSentIdx;
-        sentTapCount = 0;
-      }
-      sentTapCount++;
-      clearTimeout(sentTapTimer);
-      if (sentTapCount >= 3) {
-        sentTapCount = 0;
-        sentTapTargetIdx = -1;
-        toggleTempBookmark(globalSentIdx, sentBlock);
-        return;
-      }
-      sentTapTimer = setTimeout(() => {
-        sentTapCount = 0;
-        sentTapTargetIdx = -1;
-      }, 360);
-    });
-
     const tokens = tokenizeSentence(sent);
     let wordCounter = 0;
     tokens.forEach(tok => {
@@ -762,16 +931,6 @@ function renderPage() {
           if (tag.status === 'learned') span.classList.add('tag-learned');
           else if (tag.status === 'learning') span.classList.add('tag-learning');
         }
-        
-        // Multi-tap detection (skipped if a phrase-drag just finished)
-        span.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (suppressNextClick) {
-            suppressNextClick = false;
-            return;
-          }
-          handleWordTap(tok.text, sent, span, sentBlock);
-        });
 
         sentBlock.appendChild(span);
       } else {
@@ -784,14 +943,13 @@ function renderPage() {
     expandBtn.className = 'sentence-expand-btn';
     expandBtn.innerHTML = TRANSLATE_ICON_SVG;
     expandBtn.title = 'Translate Sentence';
-    expandBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openSentenceMode(sent, sentBlock);
-    });
 
     sentBlock.appendChild(expandBtn);
-    readerContent.appendChild(sentBlock);
+    frag.appendChild(sentBlock);
   });
+
+  readerContent.innerHTML = '';
+  readerContent.appendChild(frag);
 
   // Calculate Global Page across whole book (Page X of Y)
   let globalPage = 1;
@@ -802,12 +960,12 @@ function renderPage() {
 
   const isFirstPage = currentChapterIndex === 0 && currentPageIndex === 0;
   const isLastPage = (currentChapterIndex >= currentBook.chapters.length - 1) && (currentPageIndex >= totalPagesInCh - 1);
-  
+
   btnPrevChapter.disabled = isFirstPage;
   btnNextChapter.disabled = isLastPage;
   btnTopPrev.disabled = isFirstPage;
   btnTopNext.disabled = isLastPage;
-  
+
   pageIndicator.innerHTML = `
     <strong>Page ${globalPage} of ${currentBook.totalBookPages}</strong>
     <span>Chapter ${currentChapterIndex + 1}: ${escapeHtml(ch.title)}</span>
@@ -911,7 +1069,8 @@ async function applyWordTag(word, rawWord, status, sentenceText) {
 }
 
 function updateWordDomTags(word, status) {
-  document.querySelectorAll(`.word-token[data-word="${word}"]`).forEach(el => {
+  const safe = (window.CSS && CSS.escape) ? CSS.escape(word) : word.replace(/"/g, '\\"');
+  document.querySelectorAll(`.word-token[data-word="${safe}"]`).forEach(el => {
     el.classList.remove('tag-learned', 'tag-learning');
     if (status === 'learned') el.classList.add('tag-learned');
     else if (status === 'learning') el.classList.add('tag-learning');
@@ -955,7 +1114,7 @@ async function openWordMode(rawWord, sentenceText, tokenEl, sentBlock) {
       trContextSentence.style.display = 'none';
     }
   }
-  
+
   trEnPrimary.innerHTML = '<span class="spinner"></span>';
   trEnSynonyms.textContent = '';
   trEnCategories.innerHTML = '';
@@ -1343,6 +1502,416 @@ function escapeHtml(str) {
   if (!str) return '';
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+
+// --- Settings, Font Size, TTS Speed, Highlight Colors & Backup ---
+function applySavedPreferences() {
+  const learnedColor = localStorage.getItem('kika_color_learned');
+  const learningColor = localStorage.getItem('kika_color_learning');
+  if (learnedColor) {
+    document.documentElement.style.setProperty('--color-tag-learned', learnedColor);
+    if (pickerColorLearned) pickerColorLearned.value = learnedColor;
+  }
+  if (learningColor) {
+    document.documentElement.style.setProperty('--color-tag-learning', learningColor);
+    if (pickerColorLearning) pickerColorLearning.value = learningColor;
+  }
+
+  const savedSize = Number(localStorage.getItem('kika_font_size')) || 18;
+  applyFontSize(savedSize);
+
+  const savedRate = getSpeechRate();
+  updateTtsRateUI(savedRate);
+}
+
+function applyFontSize(px) {
+  const size = Math.max(14, Math.min(28, Number(px) || 18));
+  readerContent.style.fontSize = `${size}px`;
+  localStorage.setItem('kika_font_size', String(size));
+  const label = size <= 15 ? 'Small' : size <= 18 ? 'Medium' : size <= 21 ? 'Large' : 'XL';
+  if (lblFontSize) lblFontSize.textContent = `${label} (${size}px)`;
+  if (fontSizeGroup) {
+    fontSizeGroup.querySelectorAll('.pill-btn').forEach(btn => {
+      btn.classList.toggle('active', Number(btn.dataset.size) === size);
+    });
+  }
+}
+
+function updateTtsRateUI(rate) {
+  const r = Number(rate) || 0.95;
+  const label = r <= 0.78 ? 'Slow' : r <= 0.88 ? 'Relaxed' : r <= 1.0 ? 'Natural' : 'Fast';
+  if (lblTtsSpeed) lblTtsSpeed.textContent = `${r.toFixed(2).replace(/0$/, '')}x (${label})`;
+  if (ttsSpeedGroup) {
+    ttsSpeedGroup.querySelectorAll('.pill-btn').forEach(btn => {
+      btn.classList.toggle('active', Math.abs(Number(btn.dataset.rate) - r) < 0.02);
+    });
+  }
+}
+
+function setTagColor(kind, hex) {
+  const cssVar = kind === 'learned' ? '--color-tag-learned' : '--color-tag-learning';
+  const key = kind === 'learned' ? 'kika_color_learned' : 'kika_color_learning';
+  const picker = kind === 'learned' ? pickerColorLearned : pickerColorLearning;
+  const row = kind === 'learned' ? swatchesLearned : swatchesLearning;
+
+  document.documentElement.style.setProperty(cssVar, hex);
+  localStorage.setItem(key, hex);
+  if (picker) picker.value = hex;
+  if (row) {
+    row.querySelectorAll('.swatch-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.color.toLowerCase() === hex.toLowerCase());
+    });
+  }
+}
+
+function wireSettingsEvents() {
+  if (btnSettings) btnSettings.addEventListener('click', () => settingsModal.classList.add('open'));
+  if (btnCloseSettings) btnCloseSettings.addEventListener('click', () => settingsModal.classList.remove('open'));
+  if (btnDoneSettings) btnDoneSettings.addEventListener('click', () => settingsModal.classList.remove('open'));
+  if (settingsModal) {
+    settingsModal.addEventListener('click', (e) => {
+      if (e.target === settingsModal) settingsModal.classList.remove('open');
+    });
+  }
+
+  if (pickerColorLearned) {
+    pickerColorLearned.addEventListener('input', (e) => setTagColor('learned', e.target.value));
+  }
+  if (pickerColorLearning) {
+    pickerColorLearning.addEventListener('input', (e) => setTagColor('learning', e.target.value));
+  }
+  if (swatchesLearned) {
+    swatchesLearned.addEventListener('click', (e) => {
+      const btn = e.target.closest('.swatch-btn');
+      if (btn) setTagColor('learned', btn.dataset.color);
+    });
+  }
+  if (swatchesLearning) {
+    swatchesLearning.addEventListener('click', (e) => {
+      const btn = e.target.closest('.swatch-btn');
+      if (btn) setTagColor('learning', btn.dataset.color);
+    });
+  }
+
+  if (fontSizeGroup) {
+    fontSizeGroup.addEventListener('click', (e) => {
+      const btn = e.target.closest('.pill-btn');
+      if (btn) applyFontSize(Number(btn.dataset.size));
+    });
+  }
+  if (ttsSpeedGroup) {
+    ttsSpeedGroup.addEventListener('click', (e) => {
+      const btn = e.target.closest('.pill-btn');
+      if (btn) {
+        const rate = Number(btn.dataset.rate);
+        setSpeechRate(rate);
+        updateTtsRateUI(rate);
+      }
+    });
+  }
+
+  if (btnExportBackup) btnExportBackup.addEventListener('click', handleExportBackup);
+  if (btnImportBackup && importBackupInput) {
+    btnImportBackup.addEventListener('click', () => importBackupInput.click());
+    importBackupInput.addEventListener('change', handleImportBackup);
+  }
+}
+
+async function handleExportBackup() {
+  try {
+    if (backupStatus) backupStatus.textContent = 'Preparing backup...';
+    const data = await exportBackupData();
+    if (!data) throw new Error('Database unavailable');
+    data.settings = {
+      theme: localStorage.getItem('kika_theme'),
+      quizEnabled: localStorage.getItem('kika_quiz_enabled'),
+      quizFreq: localStorage.getItem('kika_quiz_freq'),
+      fontSize: localStorage.getItem('kika_font_size'),
+      ttsRate: localStorage.getItem('kika_tts_rate'),
+      colorLearned: localStorage.getItem('kika_color_learned'),
+      colorLearning: localStorage.getItem('kika_color_learning'),
+    };
+    const json = JSON.stringify(data);
+    const fileName = `kika-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    const blob = new Blob([json], { type: 'application/json' });
+
+    // Use native Android share sheet when available so saving to Drive/Files works cleanly
+    const file = typeof File !== 'undefined' ? new File([blob], fileName, { type: 'application/json' }) : null;
+    if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'Kika Reader Backup' });
+    } else {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    if (backupStatus) {
+      backupStatus.textContent = `Exported ${data.word_tags.length} word tags, ${data.word_cache.length} cached words.`;
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (backupStatus) backupStatus.textContent = `Export failed: ${err.message}`;
+  }
+}
+
+async function handleImportBackup(e) {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const payload = JSON.parse(text);
+    await importBackupData(payload);
+
+    if (payload.settings) {
+      const s = payload.settings;
+      if (s.theme) applyTheme(s.theme);
+      if (s.quizEnabled != null) {
+        quizEnabled = s.quizEnabled !== 'false';
+        localStorage.setItem('kika_quiz_enabled', String(quizEnabled));
+        chkQuizEnabled.checked = quizEnabled;
+      }
+      if (s.quizFreq) setQuizFrequency(s.quizFreq);
+      if (s.fontSize) applyFontSize(Number(s.fontSize));
+      if (s.ttsRate) {
+        setSpeechRate(Number(s.ttsRate));
+        updateTtsRateUI(Number(s.ttsRate));
+      }
+      if (s.colorLearned) setTagColor('learned', s.colorLearned);
+      if (s.colorLearning) setTagColor('learning', s.colorLearning);
+    }
+
+    wordTagsMap = await getAllWordTags();
+    if (currentBook) renderPage();
+    if (backupStatus) {
+      const tagCount = Array.isArray(payload.word_tags) ? payload.word_tags.length : 0;
+      backupStatus.textContent = `Imported ${tagCount} word tags successfully.`;
+    }
+  } catch (err) {
+    if (backupStatus) backupStatus.textContent = `Import failed: ${err.message}`;
+  } finally {
+    importBackupInput.value = '';
+  }
+}
+
+// --- Go to Page (Global Page Slider) ---
+function getCurrentGlobalPage() {
+  if (!currentBook) return 1;
+  let globalPage = 1;
+  for (let i = 0; i < currentChapterIndex; i++) {
+    globalPage += currentBook.chapterPageCounts[i] || 1;
+  }
+  return globalPage + currentPageIndex;
+}
+
+function resolveGlobalPage(globalPage) {
+  let rem = Math.max(1, Math.min(currentBook.totalBookPages, globalPage));
+  for (let i = 0; i < currentBook.chapters.length; i++) {
+    const count = currentBook.chapterPageCounts[i] || 1;
+    if (rem <= count) {
+      return { chapterIndex: i, pageIndex: rem - 1 };
+    }
+    rem -= count;
+  }
+  const lastCh = currentBook.chapters.length - 1;
+  return { chapterIndex: lastCh, pageIndex: Math.max(0, currentBook.chapterPageCounts[lastCh] - 1) };
+}
+
+function updateJumpPreview(globalPage) {
+  if (!currentBook) return;
+  const { chapterIndex } = resolveGlobalPage(globalPage);
+  const ch = currentBook.chapters[chapterIndex];
+  if (jumpPreviewPage) jumpPreviewPage.textContent = `Page ${globalPage} of ${currentBook.totalBookPages}`;
+  if (jumpPreviewChapter) jumpPreviewChapter.textContent = `Chapter ${chapterIndex + 1}: ${ch ? ch.title : ''}`;
+}
+
+function openJumpPageModal() {
+  if (!currentBook) return;
+  const gp = getCurrentGlobalPage();
+  jumpSlider.min = 1;
+  jumpSlider.max = currentBook.totalBookPages;
+  jumpSlider.value = gp;
+  jumpInputNumber.min = 1;
+  jumpInputNumber.max = currentBook.totalBookPages;
+  jumpInputNumber.value = gp;
+  updateJumpPreview(gp);
+  jumpPageModal.classList.add('open');
+}
+
+function jumpToGlobalPage(globalPage) {
+  if (!currentBook) return;
+  stopAutoReadPage();
+  const { chapterIndex, pageIndex } = resolveGlobalPage(globalPage);
+  currentChapterIndex = chapterIndex;
+  currentPageIndex = pageIndex;
+  renderPage();
+  buildChapterMenu();
+  readerView.scrollTop = 0;
+  saveProgress(currentBook.id, currentChapterIndex, currentPageIndex * SENTENCES_PER_PAGE, 0);
+}
+
+// --- In-Book Search (instant across cached chapters) ---
+function openSearchModal() {
+  if (!currentBook) return;
+  searchModal.classList.add('open');
+  setTimeout(() => searchInput && searchInput.focus(), 80);
+}
+
+function runBookSearch() {
+  if (!currentBook || !searchInput) return;
+  const query = searchInput.value.trim();
+  searchResultsList.innerHTML = '';
+  if (!query || query.length < 2) {
+    searchStatus.textContent = 'Enter at least 2 characters.';
+    return;
+  }
+
+  const qLower = query.toLowerCase();
+  const safePattern = escapeHtml(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hlRegex = new RegExp(`(${safePattern})`, 'gi');
+  const matches = [];
+  let pagesBefore = 0;
+  const MAX_RESULTS = 60;
+
+  for (let ci = 0; ci < currentBook.chapters.length && matches.length < MAX_RESULTS; ci++) {
+    const ch = currentBook.chapters[ci];
+    for (let si = 0; si < ch.sentences.length && matches.length < MAX_RESULTS; si++) {
+      const sent = ch.sentences[si];
+      if (sent.toLowerCase().includes(qLower)) {
+        const pi = Math.floor(si / SENTENCES_PER_PAGE);
+        matches.push({
+          chapterIndex: ci,
+          pageIndex: pi,
+          sentIdx: si,
+          globalPage: pagesBefore + pi + 1,
+          chapterTitle: ch.title,
+          sent,
+        });
+      }
+    }
+    pagesBefore += currentBook.chapterPageCounts[ci] || 1;
+  }
+
+  if (matches.length === 0) {
+    searchStatus.textContent = `No matches found for "${query}".`;
+    return;
+  }
+
+  searchStatus.textContent = matches.length >= MAX_RESULTS
+    ? `Showing first ${MAX_RESULTS} matches:`
+    : `${matches.length} match${matches.length === 1 ? '' : 'es'} found:`;
+
+  const frag = document.createDocumentFragment();
+  matches.forEach(m => {
+    const item = document.createElement('div');
+    item.className = 'search-result-item';
+    const snippet = escapeHtml(m.sent).replace(hlRegex, '<mark>$1</mark>');
+    item.innerHTML = `
+      <div class="search-result-meta">Page ${m.globalPage} • ${escapeHtml(m.chapterTitle)}</div>
+      <div class="search-result-snippet">${snippet}</div>
+    `;
+    item.addEventListener('click', () => {
+      searchModal.classList.remove('open');
+      stopAutoReadPage();
+      currentChapterIndex = m.chapterIndex;
+      currentPageIndex = m.pageIndex;
+      renderPage();
+      buildChapterMenu();
+      restoreScrollPosition(m.sentIdx, 0);
+      const targetEl = readerContent.querySelector(`.sentence-block[data-sent-idx="${m.sentIdx}"]`);
+      if (targetEl) {
+        targetEl.classList.add('active-sentence');
+        setTimeout(() => targetEl.classList.remove('active-sentence'), 2200);
+      }
+      saveProgress(currentBook.id, currentChapterIndex, m.sentIdx, 0);
+    });
+    frag.appendChild(item);
+  });
+  searchResultsList.appendChild(frag);
+}
+
+// --- Auto-Read Current Page Aloud ---
+function setAutoReadIcon(playing) {
+  if (!btnReadPage || !readPageIcon) return;
+  btnReadPage.classList.toggle('active-toggle', playing);
+  readPageIcon.innerHTML = playing
+    ? '<rect x="6" y="6" width="12" height="12" rx="2"/>'
+    : '<polygon points="5 3 19 12 5 21 5 3"/>';
+  btnReadPage.title = playing ? 'Stop reading aloud' : 'Read page aloud';
+}
+
+function stopAutoReadPage() {
+  if (!isAutoReading) return;
+  isAutoReading = false;
+  autoReadToken++;
+  setAutoReadIcon(false);
+  document.querySelectorAll('.sentence-block.reading-sentence').forEach(el => el.classList.remove('reading-sentence'));
+  stopSpeech();
+}
+
+async function toggleAutoReadPage() {
+  if (isAutoReading) {
+    stopAutoReadPage();
+    return;
+  }
+  if (!currentBook) return;
+
+  const ch = currentBook.chapters[currentChapterIndex];
+  if (!ch) return;
+
+  const startIdx = currentPageIndex * SENTENCES_PER_PAGE;
+  const endIdx = Math.min(startIdx + SENTENCES_PER_PAGE, ch.sentences.length);
+  if (startIdx >= endIdx) return;
+
+  isAutoReading = true;
+  const myToken = ++autoReadToken;
+  setAutoReadIcon(true);
+
+  for (let si = startIdx; si < endIdx; si++) {
+    if (!isAutoReading || myToken !== autoReadToken) break;
+    document.querySelectorAll('.sentence-block.reading-sentence').forEach(el => el.classList.remove('reading-sentence'));
+    const el = readerContent.querySelector(`.sentence-block[data-sent-idx="${si}"]`);
+    if (el) {
+      el.classList.add('reading-sentence');
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    await speakGerman(ch.sentences[si]);
+  }
+
+  if (myToken === autoReadToken) {
+    isAutoReading = false;
+    setAutoReadIcon(false);
+    document.querySelectorAll('.sentence-block.reading-sentence').forEach(el => el.classList.remove('reading-sentence'));
+  }
+}
+
+// Android swipe-back / hardware back button handler (called from MainActivity.java)
+window.__kikaHandleBack = () => {
+  if (drawer.classList.contains('open')) {
+    closeDrawer();
+    return true;
+  }
+  if (searchModal && searchModal.classList.contains('open')) {
+    searchModal.classList.remove('open');
+    return true;
+  }
+  if (settingsModal && settingsModal.classList.contains('open')) {
+    settingsModal.classList.remove('open');
+    return true;
+  }
+  if (jumpPageModal && jumpPageModal.classList.contains('open')) {
+    jumpPageModal.classList.remove('open');
+    return true;
+  }
+  if (chapterModal && chapterModal.classList.contains('open')) {
+    chapterModal.classList.remove('open');
+    return true;
+  }
+  return false;
+};
 
 // Start
 init();

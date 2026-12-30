@@ -1,3 +1,6 @@
+// Bump when sentence-splitting/extraction changes so cached books auto-reparse once
+export const PARSE_VERSION = 2;
+
 // Ultra-fast client-side EPUB parser & tokenized sentence reader
 import JSZip from 'jszip';
 
@@ -133,12 +136,14 @@ export async function parseEpub(arrayBuffer) {
     const h = doc.querySelector('h1, h2, h3');
     const chapterTitle = h ? h.textContent.trim() : `Chapter ${idx + 1}`;
 
-    // Extract text blocks (p, div, blockquote, li, h1-h6)
+    // Extract leaf text blocks (skip wrapper divs/blockquotes that contain nested blocks)
     const blocks = [];
-    const textNodes = doc.querySelectorAll('p, div, blockquote, li, h1, h2, h3, h4, h5, h6');
+    const BLOCK_SELECTOR = 'p, div, blockquote, li, h1, h2, h3, h4, h5, h6';
+    const textNodes = doc.querySelectorAll(BLOCK_SELECTOR);
     
     if (textNodes.length > 0) {
       textNodes.forEach(node => {
+        if (node.querySelector(BLOCK_SELECTOR)) return;
         const text = node.textContent.trim();
         if (text && text.length > 1) {
           blocks.push(text);

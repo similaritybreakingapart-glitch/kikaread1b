@@ -1,6 +1,6 @@
 // IndexedDB storage manager for Kika Mobile
 const DB_NAME = 'kika_mobile_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 let dbPromise = null;
 
@@ -33,6 +33,9 @@ export function getDB() {
         const tagStore = db.createObjectStore('word_tags', { keyPath: 'word' });
         tagStore.createIndex('status', 'status', { unique: false });
         tagStore.createIndex('bookId', 'bookId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('parsed_books')) {
+        db.createObjectStore('parsed_books', { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -87,11 +90,104 @@ export async function getBookData(id) {
 export async function deleteBook(id) {
   const db = await getDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['books', 'progress'], 'readwrite');
+    const tx = db.transaction(['books', 'progress', 'parsed_books'], 'readwrite');
     tx.objectStore('books').delete(id);
     tx.objectStore('progress').delete(id);
+    tx.objectStore('parsed_books').delete(id);
     tx.oncomplete = () => resolve(true);
     tx.onerror = () => reject(tx.error);
+  });
+}
+
+// --- Cached Parsed Books (skip ZIP unzipping on startup) ---
+export async function saveParsedBook(id, parsedBook, parseVersion) {
+  const db = await getDB();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction('parsed_books', 'readwrite');
+      tx.objectStore('parsed_books').put({
+        id,
+        parseVersion,
+        title: parsedBook.title,
+        author: parsedBook.author,
+        chapters: parsedBook.chapters,
+        totalSentences: parsedBook.totalSentences,
+        cachedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function getParsedBook(id) {
+  const db = await getDB();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction('parsed_books', 'readonly');
+      const req = tx.objectStore('parsed_books').get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+// --- Backup & Restore (JSON) ---
+function readAllFromStore(tx, storeName) {
+  return new Promise((resolve) => {
+    try {
+      const req = tx.objectStore(storeName).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+export async function exportBackupData() {
+  const db = await getDB();
+  if (!db) return null;
+  const stores = ['word_tags', 'progress', 'word_cache', 'sentence_cache'];
+  const tx = db.transaction(stores, 'readonly');
+  const [word_tags, progress, word_cache, sentence_cache] = await Promise.all(
+    stores.map(name => readAllFromStore(tx, name))
+  );
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    word_tags,
+    progress,
+    word_cache,
+    sentence_cache,
+  };
+}
+
+export async function importBackupData(payload) {
+  const db = await getDB();
+  if (!db || !payload || typeof payload !== 'object') return false;
+  const stores = ['word_tags', 'progress', 'word_cache', 'sentence_cache'];
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(stores, 'readwrite');
+      stores.forEach(name => {
+        const items = Array.isArray(payload[name]) ? payload[name] : [];
+        const store = tx.objectStore(name);
+        items.forEach(item => {
+          if (item && typeof item === 'object') store.put(item);
+        });
+      });
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
